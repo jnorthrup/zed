@@ -20,6 +20,7 @@ use x11rb::{
     errors::ConnectionError,
     properties::{WmHints, WmSizeHints},
     protocol::{
+        present::{self, ConnectionExt as _},
         sync,
         xinput::{self, ConnectionExt as _},
         xproto::{self, ClientMessageEvent, ConnectionExt, TranslateCoordinatesReply},
@@ -29,10 +30,34 @@ use x11rb::{
 };
 
 use std::{
-    cell::RefCell, ffi::c_void, fmt::Display, num::NonZeroU32, ptr::NonNull, rc::Rc, sync::Arc,
+    cell::RefCell,
+    collections::VecDeque,
+    ffi::c_void,
+    fmt::Display,
+    num::NonZeroU32,
+    ptr::NonNull,
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 use super::{X11Display, XINPUT_ALL_DEVICE_GROUPS, XINPUT_ALL_DEVICES};
+
+/// How long a presented frame may go without `PresentCompleteNotify` before
+/// frames are drawn again regardless.
+///
+/// The X server completes presents to a window on a powered-off output from a
+/// 1 Hz fallback clock, so this must stay above one second. It bounds the stall
+/// if a completion never arrives, for example when the driver drops a present
+/// to a swapchain that went out of date.
+const PRESENTATION_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How many presented frames may await `PresentCompleteNotify` before frame
+/// requests are deferred.
+///
+/// This matches the renderer's `desired_maximum_frame_latency`, so acquiring a
+/// swapchain image for the next frame does not wait for the X server.
+const MAX_PENDING_PRESENTATIONS: usize = 2;
 
 x11rb::atom_manager! {
     pub XcbAtoms: AtomsCookie {
@@ -284,6 +309,22 @@ pub struct X11WindowState {
     visibility: WindowVisibility,
     hovered: bool,
     force_render_after_recovery: bool,
+    /// Whether the X server reports this window's presents with
+    /// `PresentCompleteNotify`. Until it has, frames are not paced by
+    /// presentation, since drivers that bypass the Present extension never
+    /// report completion.
+    presentation_feedback: bool,
+    /// When each presented frame that the X server has not yet completed was
+    /// presented, oldest first.
+    ///
+    /// No frame is drawn while `MAX_PENDING_PRESENTATIONS` are pending: acquiring
+    /// the next swapchain image would block the main thread until the X server
+    /// releases one, which takes up to a second per frame when the output is
+    /// powered off.
+    pending_presentations: VecDeque<Instant>,
+    /// The frame request skipped while presentations were pending. The next frame
+    /// request includes its requirements.
+    deferred_frame: Option<RequestFrameOptions>,
     fullscreen: bool,
     client_side_decorations_supported: bool,
     decorations: WindowDecorations,
@@ -758,6 +799,20 @@ impl X11WindowState {
                 ),
             )?;
 
+            if xcb
+                .extension_information(present::X11_EXTENSION_NAME)?
+                .is_some()
+            {
+                check_reply(
+                    || "X11 PresentSelectInput failed.",
+                    xcb.present_select_input(
+                        xcb.generate_id()?,
+                        x_window,
+                        present::EventMask::COMPLETE_NOTIFY,
+                    ),
+                )?;
+            }
+
             xcb_flush(xcb);
 
             let mut renderer = {
@@ -848,6 +903,9 @@ impl X11WindowState {
                 visibility: WindowVisibility::Hidden,
                 hovered: false,
                 force_render_after_recovery: false,
+                presentation_feedback: false,
+                pending_presentations: VecDeque::new(),
+                deferred_frame: None,
                 fullscreen: false,
                 maximized_vertical: false,
                 maximized_horizontal: false,
@@ -1203,15 +1261,41 @@ impl X11WindowStatePtr {
     }
 
     pub fn refresh(&self, mut request_frame_options: RequestFrameOptions) {
+        let mut state = self.state.borrow_mut();
+        if let Some(deferred_frame) = state.deferred_frame.take() {
+            request_frame_options.require_presentation |= deferred_frame.require_presentation;
+            request_frame_options.force_render |= deferred_frame.force_render;
+        }
+        if state
+            .pending_presentations
+            .front()
+            .is_some_and(|presented_at| presented_at.elapsed() >= PRESENTATION_TIMEOUT)
+        {
+            state.pending_presentations.clear();
+        }
+        if state.pending_presentations.len() >= MAX_PENDING_PRESENTATIONS {
+            state.deferred_frame = Some(request_frame_options);
+            return;
+        }
+        // Expose events can present a frame before the refresh timer runs,
+        // so every frame request must rebuild stale atlas references after recovery.
+        request_frame_options.force_render |=
+            std::mem::take(&mut state.force_render_after_recovery);
+        drop(state);
+
         let callback = self.callbacks.borrow_mut().request_frame.take();
         if let Some(mut fun) = callback {
-            // Expose events can present a frame before the refresh timer runs,
-            // so every frame request must rebuild stale atlas references after recovery.
-            request_frame_options.force_render |=
-                std::mem::take(&mut self.state.borrow_mut().force_render_after_recovery);
             fun(request_frame_options);
             self.callbacks.borrow_mut().request_frame = Some(fun);
         }
+    }
+
+    /// Handles the X server completing a present to this window, which frees a
+    /// swapchain image for the next frame.
+    pub fn presentation_completed(&self) {
+        let mut state = self.state.borrow_mut();
+        state.presentation_feedback = true;
+        state.pending_presentations.pop_front();
     }
 
     pub fn handle_input(&self, input: PlatformInput) {
@@ -1330,6 +1414,11 @@ impl X11WindowStatePtr {
             let gpu_size = query_render_extent(&self.xcb, self.x_window)?;
             if let Some(renderer) = &mut state.renderer {
                 renderer.update_drawable_size(gpu_size);
+            }
+            if is_resize {
+                // A present that raced the resize can be rejected as out of date, and a
+                // rejected present never completes.
+                state.pending_presentations.clear();
             }
             let result = (is_resize, state.content_size(), state.scale_factor);
             if let Some(value) = state.last_sync_counter.take() {
@@ -1805,7 +1894,9 @@ impl PlatformWindow for X11Window {
             return;
         }
 
-        renderer.draw(scene);
+        if renderer.draw(scene) && inner.presentation_feedback {
+            inner.pending_presentations.push_back(Instant::now());
+        }
 
         if renderer.needs_redraw() {
             inner.force_render_after_recovery = true;
